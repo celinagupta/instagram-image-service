@@ -1,5 +1,3 @@
-version: '3.8'
-
 services:
   localstack:
     container_name: localstack_instagram
@@ -8,9 +6,10 @@ services:
       - "127.0.0.1:4566:4566"            # LocalStack Edge Port
       - "127.0.0.1:4510-4559:4510-4559"  # External services port range
     environment:
-      - SERVICES=s3,dynamodb,apigateway,lambda,iam
+      - SERVICES=s3,dynamodb,apigateway,lambda,iam,cloudformation,sts,logs,cloudwatch
       - DEBUG=1
       - AWS_DEFAULT_REGION=us-east-1
+      - LOCALSTACK_AUTH_TOKEN=${LOCALSTACK_AUTH_TOKEN:?Sign up for a free token at https://app.localstack.cloud/sign-up?plan=free and put it in a .env file next to this docker-compose.yml as LOCALSTACK_AUTH_TOKEN=your-token}
     volumes:
       - "./localstack_data:/var/lib/localstack"
       - "/var/run/docker.sock:/var/run/docker.sock"

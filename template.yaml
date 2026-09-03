@@ -12,6 +12,12 @@ Globals:
         IMAGE_BUCKET_NAME: !Ref ImageBucket
         METADATA_TABLE_NAME: !Ref ImageMetadataTable
         AWS_SAM_LOCAL: "true"
+        # LocalStack's internal DNS resolves this hostname correctly both from
+        # inside the Lambda's own container AND from the host machine, so
+        # pre-signed URLs generated here are usable by an external client
+        # (curl, Postman, a real frontend) - unlike LOCALSTACK_HOSTNAME, which
+        # resolves to an internal Docker network IP only reachable in-network.
+        AWS_ENDPOINT_URL: "http://localhost.localstack.cloud:4566"
 
 Resources:
   # S3 Bucket for image storage
@@ -116,7 +122,40 @@ Resources:
             Path: /images/{imageId}
             Method: delete
 
+  # Triggered by S3 whenever a client finishes uploading an image via the
+  # pre-signed URL. Flips the DynamoDB item's status from "pending" to
+  # "active" so list/get reflect that the file is actually there.
+  #
+  # NOTE: deliberately NOT using SAM's `Events: Type: S3` shorthand here.
+  # That shorthand relies on an auto-generated CloudFormation custom resource
+  # to wire the bucket's NotificationConfiguration after both the bucket and
+  # function exist (working around the classic S3-notification/Lambda-permission
+  # circular dependency). LocalStack's implementation of that custom resource
+  # hit an internal error in testing, so instead we grant the invoke permission
+  # declaratively (one-directional, no cycle) and wire the actual S3 event
+  # subscription with a plain `put-bucket-notification-configuration` API call
+  # after deploy - see configure_s3_trigger.sh.
+  UpdateImageStatusFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/
+      Handler: update_status.handler
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref ImageMetadataTable
+
+  UpdateImageStatusFunctionS3Permission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref UpdateImageStatusFunction
+      Action: lambda:InvokeFunction
+      Principal: s3.amazonaws.com
+      SourceArn: !GetAtt ImageBucket.Arn
+
 Outputs:
   ImageApi:
     Description: "API Gateway endpoint URL for Prod stage"
     Value: !Sub "https://${ServerlessRestApi}.execute-api.${AWS::Region}.amazonaws.com/Prod/images"
+  UpdateImageStatusFunctionArn:
+    Description: "ARN of the S3-triggered status-update function (needed to wire the bucket notification post-deploy)"
+    Value: !GetAtt UpdateImageStatusFunction.Arn

@@ -18,6 +18,7 @@ import upload
 import list_images
 import get
 import delete
+import update_status
 
 @pytest.fixture
 def aws_credentials():
@@ -256,3 +257,91 @@ def test_delete_image_success(setup_resources):
     # 5. Assert DB deletion
     db_response = table.get_item(Key={"imageId": "delete-me"})
     assert "Item" not in db_response
+
+
+# --- Unit Tests for Update-Status API (S3 -> Lambda trigger) ---
+
+def _s3_created_event(key, bucket="instagram-images-local"):
+    """Builds a minimal S3 ObjectCreated event, matching the shape S3 actually sends."""
+    return {
+        "Records": [
+            {
+                "eventName": "ObjectCreated:Put",
+                "s3": {
+                    "bucket": {"name": bucket},
+                    "object": {"key": key},
+                },
+            }
+        ]
+    }
+
+
+def test_update_status_marks_item_active(setup_resources):
+    s3, table = setup_resources
+    table.put_item(Item={
+        "imageId": "status-me",
+        "userId": "user_1",
+        "hashtag": "travel",
+        "s3Key": "images/user_1/status-me/pic.jpg",
+        "status": "pending",
+    })
+
+    event = _s3_created_event("images/user_1/status-me/pic.jpg")
+    response = update_status.handler(event, None)
+    assert response["statusCode"] == 200
+
+    db_response = table.get_item(Key={"imageId": "status-me"})
+    assert db_response["Item"]["status"] == "active"
+
+
+def test_update_status_is_idempotent(setup_resources):
+    s3, table = setup_resources
+    table.put_item(Item={
+        "imageId": "status-twice",
+        "userId": "user_1",
+        "s3Key": "images/user_1/status-twice/pic.jpg",
+        "status": "pending",
+    })
+
+    event = _s3_created_event("images/user_1/status-twice/pic.jpg")
+    # S3 delivers events at-least-once - running the handler twice must be safe
+    update_status.handler(event, None)
+    update_status.handler(event, None)
+
+    db_response = table.get_item(Key={"imageId": "status-twice"})
+    assert db_response["Item"]["status"] == "active"
+
+
+def test_update_status_missing_metadata_row_does_not_raise(setup_resources):
+    s3, table = setup_resources
+    # No matching item was ever put - simulates the row having been deleted
+    # between upload and the S3 event firing.
+    event = _s3_created_event("images/user_1/never-existed/pic.jpg")
+    response = update_status.handler(event, None)
+    assert response["statusCode"] == 200
+
+
+def test_update_status_ignores_unrecognized_key_format(setup_resources):
+    s3, table = setup_resources
+    # A key that doesn't match images/{userId}/{imageId}/{filename}
+    event = _s3_created_event("some-other-prefix/file.jpg")
+    response = update_status.handler(event, None)
+    assert response["statusCode"] == 200
+    assert response["updated"] == []
+
+
+def test_update_status_handles_multiple_records(setup_resources):
+    s3, table = setup_resources
+    table.put_item(Item={"imageId": "multi-1", "s3Key": "images/u/multi-1/a.jpg", "status": "pending"})
+    table.put_item(Item={"imageId": "multi-2", "s3Key": "images/u/multi-2/b.jpg", "status": "pending"})
+
+    event = {
+        "Records": [
+            {"s3": {"bucket": {"name": "instagram-images-local"}, "object": {"key": "images/u/multi-1/a.jpg"}}},
+            {"s3": {"bucket": {"name": "instagram-images-local"}, "object": {"key": "images/u/multi-2/b.jpg"}}},
+        ]
+    }
+    update_status.handler(event, None)
+
+    assert table.get_item(Key={"imageId": "multi-1"})["Item"]["status"] == "active"
+    assert table.get_item(Key={"imageId": "multi-2"})["Item"]["status"] == "active"
